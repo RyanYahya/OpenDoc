@@ -1,11 +1,13 @@
-# Forme text writer, font subset, and bidirectional text repair
+# Forme text writer, font subset, bidirectional text, and PDF encoding repair
 
-OpenDoc uses `@formepdf/core` **0.20.1-opendoc.4**, based on upstream
+OpenDoc uses `@formepdf/core` **0.20.1-opendoc.5**, based on upstream
 [`v0.20.1`, commit `0d706f839617b775e90edcc93d6001a8b0145a78`](https://github.com/formepdf/forme/tree/0d706f839617b775e90edcc93d6001a8b0145a78).
 The published JavaScript interface is unchanged apart from one added layout
 field. `text-writer.patch` repairs the Rust PDF writer, `font-subset.patch`
-repairs embedded TrueType metadata, and `bidi-rtl.patch` repairs Arabic and
-other right-to-left text. `core-types.patch` adds the layout `direction` field to
+repairs embedded TrueType metadata, `bidi-rtl.patch` repairs Arabic and
+other right-to-left text, and `pdf-encoding.patch` embeds CFF-outline fonts
+with their correct PDF font type and writes non-ASCII text strings as UTF-16BE.
+`core-types.patch` adds the layout `direction` field to
 the published declarations, matching the source change in `bidi-rtl.patch`.
 The source repository's archive contains rebuilt bundler, web, and Node WASM
 engines. The workspace override pins this repaired engine for contributors.
@@ -112,6 +114,49 @@ space where the direction changes when it joins text runs; `row-reverse`
 remains unimplemented upstream; running headers and footers do not inherit the
 document style, so OpenDoc repeats their direction explicitly.
 
+## PDF encoding repair
+
+Upstream 0.20.1 embedded every custom font as a TrueType `CIDFontType2` with
+`FontFile2`. An OpenType font with PostScript outlines (`OTTO`, a `CFF ` table,
+such as STIX Two Math) failed TrueType subsetting and was embedded whole under
+that TrueType declaration, which PDF readers report as a font type mismatch and
+mail scanners may reject. Document metadata, outline titles, alternate text,
+and similar dictionary strings were written as raw UTF-8 in literal strings, so
+readers decoded Arabic titles as PDFDocEncoding mojibake. `pdf-encoding.patch`:
+
+- Embeds CFF-outline fonts as `CIDFontType0` with a `FontFile3 /Subtype
+  /CIDFontType0C` program and no CIDToGIDMap (PDF 32000-1 §9.7.4, §9.9). The
+  new `font/cff.rs` rebuilds the `CFF ` table as a CID-keyed CFF whose glyph
+  *i* has CID *i*. One source glyph may occupy several CIDs, preserving the
+  text writer's one-CID-per-source-string allocation. Name-keyed fonts gain a
+  single Font DICT; CID-keyed fonts keep the Font DICTs their glyphs use.
+  The Top DICT carries the source FontMatrix (or the explicit 1/1000 default)
+  and each Font DICT the matrix that concatenates to the source scale.
+- Copies charstrings unchanged and keeps subroutine numbering. Subroutines no
+  selected glyph reaches become a bare `return`, so a five-glyph STIX Two Math
+  subset is about 18 KB instead of the 838 KB font. A charstring that computes
+  subroutine numbers keeps every subroutine.
+- Rejects fonts with only `CFF2` outlines and charstrings that compose accents
+  with the deprecated `endchar` seac form, with a font error naming the face.
+  TrueType fonts keep the unchanged `FontFile2` path.
+- Writes PDF text strings (PDF 32000-1 §7.9.2.2) as literal strings when they
+  are printable ASCII, and otherwise as UTF-16BE hexadecimal strings with a byte
+  order mark: the Info `/Title`, `/Author`, and `/Subject`; outline titles; link
+  `/Contents`; structure `/Alt`; attachment `/UF` and `/Desc`; and signature
+  `/Reason`, `/Location`, and `/ContactInfo`. Byte strings such as `/URI`, `/F`,
+  and name-tree keys are unchanged.
+
+With only TrueType fonts, every content stream and font program is byte for
+byte as with `opendoc.4`; only text strings that are not printable ASCII
+change. The welcome document and presentation and every template and theme
+specimen were compared: their em dashes, line breaks, and other non-ASCII
+characters in titles, outline entries, and alternate text are now UTF-16BE,
+where `pdfinfo` previously showed `Neutral — A page with purpose` as
+`Neutral â•ﬂ A page with purpose`. `tests/pdf-encoding.test.ts` checks the font dictionaries,
+the embedded CFF program, pdf.js text and drawing, `pdffonts` and `pdfinfo`
+when installed, and font import; the patch adds engine tests for the CFF
+rebuild and text strings.
+
 ## Rebuild
 
 In a source checkout, `pnpm install --frozen-lockfile` uses the checked-in archive
@@ -123,12 +168,12 @@ node scripts/rebuild-forme.mjs
 ```
 
 The script verifies the upstream commit and original npm tarball SHA-512, applies
-the three readable source patches, runs the engine's library tests, builds all three
+the four readable source patches, runs the engine's library tests, builds all three
 WASM entry points with the upstream lockfile, and packages the existing published JS
 with those engines and the declaration patch. Build files stay in a fresh operating-system temporary directory;
 an optional first argument chooses a new directory that must not already exist.
 The printed directory is retained for inspecting build results. The script
-then packs `formepdf-core-0.20.1-opendoc.4.tgz` into `vendor/formepdf`,
+then packs `formepdf-core-0.20.1-opendoc.5.tgz` into `vendor/formepdf`,
 replacing the checked-in archive. Set `RUSTUP_TOOLCHAIN=stable` only if that
 installed toolchain is exactly 1.98.1.
 
