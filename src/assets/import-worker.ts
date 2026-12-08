@@ -200,6 +200,9 @@ async function fonts(files: UploadFile[]): Promise<PreparedFonts> {
       if ('fonts' in opened) throw new Error('Font collections are not supported.');
       font = opened;
       if (Object.keys(font.variationAxes ?? {}).length) throw new Error('Variable fonts are not supported. Export a static TTF or OTF face.');
+      // PDFs embed TrueType (glyf) and CFF outlines; CFF2 has no PDF font program type.
+      const tables = (font as Font & { directory?: { tables?: Record<string, unknown> } }).directory?.tables ?? {};
+      if ('CFF2' in tables && !('CFF ' in tables)) throw new Error('CFF2 outlines are not supported. Export a static TTF or an OTF face with CFF outlines.');
       if (!font.numGlyphs || !font.familyName) throw new Error('The font has no readable family or glyphs.');
     } catch (error) { throw new Error(`${file.filename}: ${error instanceof Error ? error.message : 'The font metadata could not be read.'}`); }
     const family = (font.getName('preferredFamily', 'en') || font.familyName).trim();

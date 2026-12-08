@@ -34,7 +34,7 @@ if (run('wasm-pack', ['--version'], work, true).trim() !== 'wasm-pack 0.15.0') t
 run('git', ['clone', '--depth', '1', '--branch', 'v0.20.1', 'https://github.com/formepdf/forme.git', 'source']);
 const source = resolve(work, 'source');
 if (run('git', ['rev-parse', 'HEAD'], source, true).trim() !== commit) throw new Error('The upstream tag no longer matches the pinned commit.');
-for (const patch of ['text-writer.patch', 'font-subset.patch', 'bidi-rtl.patch']) {
+for (const patch of ['text-writer.patch', 'font-subset.patch', 'bidi-rtl.patch', 'pdf-encoding.patch']) {
   run('git', ['apply', '--check', resolve(destination, patch)], source);
   run('git', ['apply', resolve(destination, patch)], source);
 }
@@ -58,7 +58,7 @@ for (const folder of ['pkg', 'pkg-web', 'pkg-node']) {
   rmSync(resolve(pkg, folder, '.gitignore'), { force: true });
 }
 const manifest = JSON.parse(readFileSync(resolve(pkg, 'package.json'), 'utf8'));
-manifest.version = '0.20.1-opendoc.4';
+manifest.version = '0.20.1-opendoc.5';
 writeFileSync(resolve(pkg, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 cpSync(resolve(source, 'LICENSE'), resolve(pkg, 'LICENSE'));
 run('npm', ['pack', '--ignore-scripts', '--pack-destination', destination], pkg);

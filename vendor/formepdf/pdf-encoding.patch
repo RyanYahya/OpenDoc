@@ -1,0 +1,1219 @@
+diff --git a/engine/src/font/cff.rs b/engine/src/font/cff.rs
+new file mode 100644
+index 0000000..9208d6d
+--- /dev/null
++++ b/engine/src/font/cff.rs
+@@ -0,0 +1,854 @@
++//! # CFF subsetter for PDF embedding
++//!
++//! OpenType fonts with PostScript outlines (`OTTO` files with a `CFF ` table)
++//! cannot be embedded as TrueType `FontFile2` programs. This module rebuilds
++//! the `CFF ` table as a CID-keyed CFF program for a `CIDFontType0` font with a
++//! `FontFile3 /Subtype /CIDFontType0C` stream (PDF 32000-1 §9.7.4, §9.9).
++//!
++//! Output glyph `i` is `glyphs[i]` of the source and its CID is `i` (identity
++//! charset), so PDF character codes select glyphs without a CIDToGIDMap, which
++//! `CIDFontType0` fonts cannot have. A source glyph may appear more than once:
++//! the PDF writer gives one glyph several CIDs when it carries several source
++//! strings. Name-keyed fonts become CID-keyed with one Font DICT; CID-keyed
++//! fonts keep the Font DICTs their selected glyphs use.
++//!
++//! Charstrings are copied unchanged, so subroutine numbers and biases stay
++//! valid. Subroutines that no selected glyph reaches are replaced by a bare
++//! `return`. Fonts whose charstrings compute subroutine numbers keep every
++//! subroutine. FontMatrix placement follows the Top DICT/Font DICT
++//! concatenation of Adobe Technical Note #5176.
++
++use std::collections::BTreeMap;
++
++const OP_ROS: u16 = 0x0C1E;
++const OP_CID_COUNT: u16 = 0x0C22;
++const OP_FD_ARRAY: u16 = 0x0C24;
++const OP_FD_SELECT: u16 = 0x0C25;
++const OP_FONT_MATRIX: u16 = 0x0C07;
++const OP_CHARSTRING_TYPE: u16 = 0x0C06;
++const OP_SYNTHETIC_BASE: u16 = 0x0C14;
++const OP_FONT_BBOX: u16 = 5;
++const OP_CHARSET: u16 = 15;
++const OP_CHARSTRINGS: u16 = 17;
++const OP_PRIVATE: u16 = 18;
++const OP_SUBRS: u16 = 19;
++
++/// Standard strings occupy SIDs 0–390; custom strings follow.
++const SID_ADOBE: i32 = 391;
++const SID_IDENTITY: i32 = 392;
++
++/// Build a CID-keyed CFF program from an OpenType `CFF ` table.
++///
++/// `glyphs[0]` should be 0 (`.notdef`). Every entry must be a valid source
++/// glyph index.
++pub fn subset_cff(cff: &[u8], glyphs: &[u16]) -> Result<Vec<u8>, String> {
++    if glyphs.is_empty() || glyphs.len() > u16::MAX as usize {
++        return Err("A CFF subset needs between 1 and 65535 glyphs".into());
++    }
++    let font = SourceFont::parse(cff)?;
++    for &gid in glyphs {
++        if gid as usize >= font.charstrings.len() {
++            return Err(format!("Glyph {gid} is outside the CFF CharStrings INDEX"));
++        }
++    }
++
++    // Font DICTs used by the selected glyphs, renumbered in first-use order.
++    let mut fd_remap: BTreeMap<u8, u8> = BTreeMap::new();
++    let mut new_fd_select = Vec::with_capacity(glyphs.len());
++    for &gid in glyphs {
++        let fd = font.fd_select(gid)?;
++        let next = fd_remap.len() as u8;
++        new_fd_select.push(*fd_remap.entry(fd).or_insert(next));
++    }
++
++    // Reachable subroutines; anything unreached becomes `return`.
++    let mut used_global = vec![false; font.global_subrs.len()];
++    let mut used_local: Vec<Vec<bool>> =
++        font.fds.iter().map(|fd| vec![false; fd.local_subrs.len()]).collect();
++    for &gid in glyphs {
++        let fd = font.fd_select(gid)? as usize;
++        let mut walker = Walker {
++            global: &font.global_subrs,
++            local: &font.fds[fd].local_subrs,
++            used_global: &mut used_global,
++            used_local: &mut used_local[fd],
++            stack: Vec::new(),
++            stems: 0,
++        };
++        match walker.run(font.charstrings[gid as usize], 0) {
++            Ok(_) => {}
++            Err(Walk::Seac) => {
++                return Err(
++                    "The font composes accented glyphs with the deprecated endchar seac form"
++                        .into(),
++                )
++            }
++            Err(Walk::Unsupported) => {
++                used_global.iter_mut().for_each(|used| *used = true);
++                for fd in used_local.iter_mut() {
++                    fd.iter_mut().for_each(|used| *used = true);
++                }
++                break;
++            }
++        }
++    }
++
++    const RETURN: &[u8] = &[11];
++    let pick = |subrs: &[&[u8]], used: &[bool]| -> Vec<Vec<u8>> {
++        subrs
++            .iter()
++            .zip(used)
++            .map(|(code, &keep)| if keep { code.to_vec() } else { RETURN.to_vec() })
++            .collect()
++    };
++
++    // Font DICTs and Private DICTs, in new FD order.
++    let mut fd_order: Vec<(u8, u8)> = fd_remap.iter().map(|(&old, &new)| (new, old)).collect();
++    fd_order.sort();
++    let mut privates = Vec::new();
++    for &(_, old) in &fd_order {
++        let fd = &font.fds[old as usize];
++        let subrs = if fd.local_subrs.is_empty() {
++            Vec::new()
++        } else {
++            index(&pick(&fd.local_subrs, &used_local[old as usize]))
++        };
++        privates.push((fd, private_dict(fd.private, !fd.local_subrs.is_empty())?, subrs));
++    }
++
++    let top_matrix = font.top_matrix.clone();
++    let font_matrix_for = |fd: &SourceFd| -> Vec<u8> {
++        match (&font.top_matrix, &fd.matrix) {
++            // Name-keyed fonts and Font DICTs without a matrix: identity, so
++            // the Top DICT matrix alone applies.
++            (_, None) => {
++                let mut out = Vec::new();
++                for value in [1, 0, 0, 1, 0, 0] {
++                    out.extend(int(value));
++                }
++                out
++            }
++            (Some(_), Some(matrix)) => matrix.raw.clone(),
++            // A Top DICT without a matrix means the default 0.001 scale; it
++            // is written explicitly, so the Font DICT matrix is scaled back.
++            (None, Some(matrix)) => matrix.values.iter().flat_map(|v| real(v * 1000.0)).collect(),
++        }
++    };
++    let fd_dicts: Vec<Vec<u8>> = privates
++        .iter()
++        .map(|(fd, private, _)| {
++            let mut dict = font_matrix_for(fd);
++            dict.extend(op(OP_FONT_MATRIX));
++            dict.extend(int5(private.len() as i32));
++            dict.extend(int5(0)); // patched below
++            dict.extend(op(OP_PRIVATE));
++            dict
++        })
++        .collect();
++
++    // Fixed pieces.
++    let header = [1u8, 0, 4, 4];
++    let names = index(&[font.name.to_vec()]);
++    let strings = index(&[b"Adobe".to_vec(), b"Identity".to_vec()]);
++    let globals = index(&pick(&font.global_subrs, &used_global));
++    let charset = if glyphs.len() <= 1 {
++        vec![0u8]
++    } else {
++        let mut charset = vec![2u8, 0, 1];
++        charset.extend(((glyphs.len() - 2) as u16).to_be_bytes());
++        charset
++    };
++    let mut fd_select = vec![0u8];
++    fd_select.extend(&new_fd_select);
++    let charstrings = index(
++        &glyphs
++            .iter()
++            .map(|&gid| font.charstrings[gid as usize].to_vec())
++            .collect::<Vec<_>>(),
++    );
++
++    let top = |charset_at: usize, fd_select_at: usize, charstrings_at: usize, fd_array_at: usize| {
++        let mut dict = Vec::new();
++        dict.extend(int(SID_ADOBE));
++        dict.extend(int(SID_IDENTITY));
++        dict.extend(int(0));
++        dict.extend(op(OP_ROS));
++        if let Some(bbox) = &font.bbox {
++            dict.extend(bbox);
++            dict.extend(op(OP_FONT_BBOX));
++        }
++        match &top_matrix {
++            Some(matrix) => dict.extend(&matrix.raw),
++            None => {
++                for value in [0.001, 0.0, 0.0, 0.001, 0.0, 0.0] {
++                    dict.extend(real(value));
++                }
++            }
++        }
++        dict.extend(op(OP_FONT_MATRIX));
++        dict.extend(int5(glyphs.len() as i32));
++        dict.extend(op(OP_CID_COUNT));
++        dict.extend(int5(charset_at as i32));
++        dict.extend(op(OP_CHARSET));
++        dict.extend(int5(fd_select_at as i32));
++        dict.extend(op(OP_FD_SELECT));
++        dict.extend(int5(charstrings_at as i32));
++        dict.extend(op(OP_CHARSTRINGS));
++        dict.extend(int5(fd_array_at as i32));
++        dict.extend(op(OP_FD_ARRAY));
++        index(&[dict])
++    };
++
++    // Every offset is a five-byte integer, so sizes do not depend on values.
++    let top_len = top(0, 0, 0, 0).len();
++    let charset_at = header.len() + names.len() + top_len + strings.len() + globals.len();
++    let fd_select_at = charset_at + charset.len();
++    let charstrings_at = fd_select_at + fd_select.len();
++    let fd_array_at = charstrings_at + charstrings.len();
++    let fd_array_len = index(&fd_dicts).len();
++    let mut private_at = fd_array_at + fd_array_len;
++    let mut fd_dicts = fd_dicts;
++    for (dict, (_, private, subrs)) in fd_dicts.iter_mut().zip(&privates) {
++        let at = dict.len() - 6;
++        dict[at..at + 5].copy_from_slice(&int5(private_at as i32));
++        private_at += private.len() + subrs.len();
++    }
++
++    let mut out = Vec::with_capacity(private_at);
++    out.extend(header);
++    out.extend(names);
++    out.extend(top(charset_at, fd_select_at, charstrings_at, fd_array_at));
++    out.extend(strings);
++    out.extend(globals);
++    out.extend(charset);
++    out.extend(fd_select);
++    out.extend(charstrings);
++    out.extend(index(&fd_dicts));
++    for (_, private, subrs) in privates {
++        out.extend(private);
++        out.extend(subrs);
++    }
++    debug_assert_eq!(out.len(), private_at);
++    Ok(out)
++}
++
++// ─── Source font ────────────────────────────────────────────────
++
++#[derive(Clone)]
++struct Matrix {
++    raw: Vec<u8>,
++    values: Vec<f64>,
++}
++
++struct SourceFd<'a> {
++    private: &'a [u8],
++    local_subrs: Vec<&'a [u8]>,
++    matrix: Option<Matrix>,
++}
++
++struct SourceFont<'a> {
++    name: &'a [u8],
++    bbox: Option<Vec<u8>>,
++    top_matrix: Option<Matrix>,
++    charstrings: Vec<&'a [u8]>,
++    global_subrs: Vec<&'a [u8]>,
++    fds: Vec<SourceFd<'a>>,
++    /// `None` for name-keyed fonts, which use Font DICT 0 for every glyph.
++    fd_select: Option<Vec<u8>>,
++}
++
++impl<'a> SourceFont<'a> {
++    fn parse(cff: &'a [u8]) -> Result<Self, String> {
++        if cff.len() < 4 || cff[0] != 1 {
++            return Err("Only CFF version 1 outlines are supported".into());
++        }
++        let (names, at) = parse_index(cff, cff[2] as usize)?;
++        let (tops, at) = parse_index(cff, at)?;
++        let (_strings, at) = parse_index(cff, at)?;
++        let (global_subrs, _) = parse_index(cff, at)?;
++        if names.len() != 1 || tops.len() != 1 {
++            return Err("The CFF table must contain exactly one font".into());
++        }
++        let top = parse_dict(tops[0])?;
++        let get = |op: u16| top.iter().find(|entry| entry.op == op);
++        if get(OP_SYNTHETIC_BASE).is_some() {
++            return Err("Synthetic CFF fonts are not supported".into());
++        }
++        if let Some(kind) = get(OP_CHARSTRING_TYPE) {
++            if kind.values != [2.0] {
++                return Err("Only Type 2 charstrings are supported".into());
++            }
++        }
++        let offset = |entry: Option<&DictEntry>, what: &str| -> Result<usize, String> {
++            match entry.and_then(|entry| entry.values.last()) {
++                Some(&value) if value >= 0.0 && (value as usize) < cff.len() => Ok(value as usize),
++                _ => Err(format!("The CFF Top DICT has no valid {what} offset")),
++            }
++        };
++        let (charstrings, _) = parse_index(cff, offset(get(OP_CHARSTRINGS), "CharStrings")?)?;
++        if charstrings.is_empty() {
++            return Err("The CFF font has no glyphs".into());
++        }
++
++        let (fds, fd_select) = if get(OP_ROS).is_some() {
++            let (dicts, _) = parse_index(cff, offset(get(OP_FD_ARRAY), "FDArray")?)?;
++            let mut fds = Vec::new();
++            for dict in dicts {
++                let dict = parse_dict(dict)?;
++                let matrix = dict.iter().find(|entry| entry.op == OP_FONT_MATRIX).map(Matrix::from);
++                fds.push(SourceFd { matrix, ..source_private(cff, &dict)? });
++            }
++            let at = offset(get(OP_FD_SELECT), "FDSelect")?;
++            let select = parse_fd_select(cff, at, charstrings.len())?;
++            if select.iter().any(|&fd| fd as usize >= fds.len()) {
++                return Err("The CFF FDSelect refers to a missing Font DICT".into());
++            }
++            (fds, Some(select))
++        } else {
++            (vec![source_private(cff, &top)?], None)
++        };
++
++        Ok(SourceFont {
++            name: names[0],
++            bbox: get(OP_FONT_BBOX).map(|entry| entry.raw.to_vec()),
++            top_matrix: get(OP_FONT_MATRIX).map(Matrix::from),
++            charstrings,
++            global_subrs,
++            fds,
++            fd_select,
++        })
++    }
++
++    fn fd_select(&self, gid: u16) -> Result<u8, String> {
++        match &self.fd_select {
++            None => Ok(0),
++            Some(select) => select
++                .get(gid as usize)
++                .copied()
++                .ok_or_else(|| format!("Glyph {gid} has no Font DICT")),
++        }
++    }
++}
++
++impl From<&DictEntry<'_>> for Matrix {
++    fn from(entry: &DictEntry) -> Self {
++        Matrix { raw: entry.raw.to_vec(), values: entry.values.clone() }
++    }
++}
++
++/// The Private DICT and local subroutines named by a Top DICT or Font DICT.
++fn source_private<'a>(cff: &'a [u8], dict: &[DictEntry]) -> Result<SourceFd<'a>, String> {
++    let Some(entry) = dict.iter().find(|entry| entry.op == OP_PRIVATE) else {
++        return Ok(SourceFd { private: &[], local_subrs: Vec::new(), matrix: None });
++    };
++    let [size, at] = entry.values[..] else {
++        return Err("The CFF Private operator needs a size and an offset".into());
++    };
++    let (size, at) = (size as usize, at as usize);
++    let private = cff
++        .get(at..at.checked_add(size).ok_or("Private DICT overflow")?)
++        .ok_or("The CFF Private DICT is outside the table")?;
++    let subrs = parse_dict(private)?
++        .iter()
++        .find(|entry| entry.op == OP_SUBRS)
++        .and_then(|entry| entry.values.first().copied());
++    let local_subrs = match subrs {
++        Some(relative) if relative > 0.0 => parse_index(cff, at + relative as usize)?.0,
++        _ => Vec::new(),
++    };
++    Ok(SourceFd { private, local_subrs, matrix: None })
++}
++
++fn parse_fd_select(cff: &[u8], at: usize, glyphs: usize) -> Result<Vec<u8>, String> {
++    let short = || "The CFF FDSelect is truncated".to_string();
++    match cff.get(at) {
++        Some(0) => Ok(cff.get(at + 1..at + 1 + glyphs).ok_or_else(short)?.to_vec()),
++        Some(3) => {
++            let ranges = read_u16(cff, at + 1).ok_or_else(short)? as usize;
++            let mut select = vec![0u8; glyphs];
++            for range in 0..ranges {
++                let base = at + 3 + range * 3;
++                let first = read_u16(cff, base).ok_or_else(short)? as usize;
++                let fd = *cff.get(base + 2).ok_or_else(short)?;
++                let end = read_u16(cff, base + 3).ok_or_else(short)? as usize;
++                if first > end || end > glyphs {
++                    return Err("The CFF FDSelect ranges are invalid".into());
++                }
++                select[first..end].fill(fd);
++            }
++            Ok(select)
++        }
++        _ => Err("Unsupported CFF FDSelect format".into()),
++    }
++}
++
++/// Rewrite a Private DICT so its local subroutines immediately follow it.
++fn private_dict(private: &[u8], has_subrs: bool) -> Result<Vec<u8>, String> {
++    let mut out = Vec::with_capacity(private.len() + 6);
++    for entry in parse_dict(private)? {
++        if entry.op != OP_SUBRS {
++            out.extend(entry.raw);
++            out.extend(op(entry.op));
++        }
++    }
++    if has_subrs {
++        let len = out.len() + 6;
++        out.extend(int5(len as i32));
++        out.extend(op(OP_SUBRS));
++    }
++    Ok(out)
++}
++
++// ─── INDEX and DICT ─────────────────────────────────────────────
++
++fn read_u16(data: &[u8], at: usize) -> Option<u16> {
++    Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]))
++}
++
++/// Parse an INDEX at `at`, returning its items and the offset after it.
++fn parse_index(data: &[u8], at: usize) -> Result<(Vec<&[u8]>, usize), String> {
++    let short = || format!("The CFF INDEX at {at} is truncated");
++    let count = read_u16(data, at).ok_or_else(short)? as usize;
++    if count == 0 {
++        return Ok((Vec::new(), at + 2));
++    }
++    let size = *data.get(at + 2).ok_or_else(short)? as usize;
++    if !(1..=4).contains(&size) {
++        return Err(format!("The CFF INDEX at {at} has an invalid offset size"));
++    }
++    let offsets = at + 3;
++    let read = |i: usize| -> Result<usize, String> {
++        let bytes = data.get(offsets + i * size..offsets + (i + 1) * size).ok_or_else(short)?;
++        Ok(bytes.iter().fold(0usize, |value, &byte| value << 8 | byte as usize))
++    };
++    let base = offsets + (count + 1) * size - 1;
++    let mut items = Vec::with_capacity(count);
++    let mut start = read(0)?;
++    for i in 1..=count {
++        let end = read(i)?;
++        if start == 0 || end < start {
++            return Err(format!("The CFF INDEX at {at} has invalid offsets"));
++        }
++        items.push(data.get(base + start..base + end).ok_or_else(short)?);
++        start = end;
++    }
++    Ok((items, base + start))
++}
++
++/// Serialize an INDEX with four-byte offsets.
++fn index(items: &[Vec<u8>]) -> Vec<u8> {
++    if items.is_empty() {
++        return vec![0, 0];
++    }
++    let mut out = Vec::new();
++    out.extend((items.len() as u16).to_be_bytes());
++    out.push(4);
++    let mut offset = 1u32;
++    out.extend(offset.to_be_bytes());
++    for item in items {
++        offset += item.len() as u32;
++        out.extend(offset.to_be_bytes());
++    }
++    for item in items {
++        out.extend(item);
++    }
++    out
++}
++
++struct DictEntry<'a> {
++    op: u16,
++    /// The operand bytes exactly as written.
++    raw: &'a [u8],
++    values: Vec<f64>,
++}
++
++fn parse_dict(data: &[u8]) -> Result<Vec<DictEntry<'_>>, String> {
++    let bad = || "The CFF DICT is malformed".to_string();
++    let mut entries = Vec::new();
++    let (mut i, mut start, mut values) = (0, 0, Vec::new());
++    while i < data.len() {
++        let b0 = data[i];
++        match b0 {
++            0..=21 => {
++                let code = if b0 == 12 {
++                    i += 1;
++                    0x0C00 | *data.get(i).ok_or_else(bad)? as u16
++                } else {
++                    b0 as u16
++                };
++                let raw_end = if b0 == 12 { i - 1 } else { i };
++                entries.push(DictEntry { op: code, raw: &data[start..raw_end], values: std::mem::take(&mut values) });
++                i += 1;
++                start = i;
++            }
++            28 => {
++                let bytes = data.get(i + 1..i + 3).ok_or_else(bad)?;
++                values.push(i16::from_be_bytes([bytes[0], bytes[1]]) as f64);
++                i += 3;
++            }
++            29 => {
++                let bytes = data.get(i + 1..i + 5).ok_or_else(bad)?;
++                values.push(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64);
++                i += 5;
++            }
++            30 => {
++                let mut text = String::new();
++                i += 1;
++                'real: loop {
++                    let byte = *data.get(i).ok_or_else(bad)?;
++                    i += 1;
++                    for nibble in [byte >> 4, byte & 15] {
++                        match nibble {
++                            0..=9 => text.push((b'0' + nibble) as char),
++                            0xA => text.push('.'),
++                            0xB => text.push('E'),
++                            0xC => text.push_str("E-"),
++                            0xE => text.push('-'),
++                            0xF => break 'real,
++                            _ => return Err(bad()),
++                        }
++                    }
++                }
++                values.push(text.parse().map_err(|_| bad())?);
++            }
++            32..=246 => {
++                values.push(b0 as f64 - 139.0);
++                i += 1;
++            }
++            247..=254 => {
++                let b1 = *data.get(i + 1).ok_or_else(bad)? as f64;
++                values.push(if b0 < 251 {
++                    (b0 as f64 - 247.0) * 256.0 + b1 + 108.0
++                } else {
++                    -(b0 as f64 - 251.0) * 256.0 - b1 - 108.0
++                });
++                i += 2;
++            }
++            _ => return Err(bad()),
++        }
++    }
++    Ok(entries)
++}
++
++fn op(code: u16) -> Vec<u8> {
++    if code >= 0x0C00 {
++        vec![12, (code & 0xFF) as u8]
++    } else {
++        vec![code as u8]
++    }
++}
++
++fn int5(value: i32) -> [u8; 5] {
++    let b = value.to_be_bytes();
++    [29, b[0], b[1], b[2], b[3]]
++}
++
++fn int(value: i32) -> Vec<u8> {
++    match value {
++        -107..=107 => vec![(value + 139) as u8],
++        108..=1131 => {
++            let v = value - 108;
++            vec![(v / 256 + 247) as u8, (v % 256) as u8]
++        }
++        -1131..=-108 => {
++            let v = -value - 108;
++            vec![(v / 256 + 251) as u8, (v % 256) as u8]
++        }
++        _ => int5(value).to_vec(),
++    }
++}
++
++fn real(value: f64) -> Vec<u8> {
++    if value.fract() == 0.0 && value.abs() < 1e9 {
++        return int(value as i32);
++    }
++    let text = format!("{value:.12}");
++    let mut nibbles: Vec<u8> = text
++        .trim_end_matches('0')
++        .trim_end_matches('.')
++        .bytes()
++        .map(|c| match c {
++            b'.' => 0xA,
++            b'-' => 0xE,
++            digit => digit - b'0',
++        })
++        .collect();
++    nibbles.push(0xF);
++    if nibbles.len() % 2 == 1 {
++        nibbles.push(0xF);
++    }
++    let mut out = vec![30];
++    out.extend(nibbles.chunks(2).map(|pair| pair[0] << 4 | pair[1]));
++    out
++}
++
++// ─── Charstring walker ──────────────────────────────────────────
++
++enum Walk {
++    /// `endchar` with accent arguments, which needs StandardEncoding glyph
++    /// names that a CID-keyed font does not have.
++    Seac,
++    /// The charstring cannot be followed statically; keep every subroutine.
++    Unsupported,
++}
++
++struct Walker<'a, 'b> {
++    global: &'a [&'a [u8]],
++    local: &'a [&'a [u8]],
++    used_global: &'b mut [bool],
++    used_local: &'b mut [bool],
++    stack: Vec<f64>,
++    stems: usize,
++}
++
++fn bias(count: usize) -> i64 {
++    if count < 1240 {
++        107
++    } else if count < 33900 {
++        1131
++    } else {
++        32768
++    }
++}
++
++impl Walker<'_, '_> {
++    /// Follow one charstring; `Ok(true)` once `endchar` is reached.
++    fn run(&mut self, code: &[u8], depth: usize) -> Result<bool, Walk> {
++        if depth > 10 {
++            return Err(Walk::Unsupported);
++        }
++        let mut i = 0;
++        while i < code.len() {
++            let b0 = code[i];
++            i += 1;
++            match b0 {
++                32..=246 => self.stack.push(b0 as f64 - 139.0),
++                247..=254 => {
++                    let b1 = *code.get(i).ok_or(Walk::Unsupported)? as f64;
++                    i += 1;
++                    self.stack.push(if b0 < 251 {
++                        (b0 as f64 - 247.0) * 256.0 + b1 + 108.0
++                    } else {
++                        -(b0 as f64 - 251.0) * 256.0 - b1 - 108.0
++                    });
++                }
++                28 => {
++                    let bytes = code.get(i..i + 2).ok_or(Walk::Unsupported)?;
++                    self.stack.push(i16::from_be_bytes([bytes[0], bytes[1]]) as f64);
++                    i += 2;
++                }
++                255 => {
++                    let bytes = code.get(i..i + 4).ok_or(Walk::Unsupported)?;
++                    let fixed = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
++                    self.stack.push(fixed as f64 / 65536.0);
++                    i += 4;
++                }
++                // hstem, vstem, hstemhm, vstemhm
++                1 | 3 | 18 | 23 => {
++                    self.stems += self.stack.len() / 2;
++                    self.stack.clear();
++                }
++                // hintmask, cntrmask: pending operands are an implicit vstem.
++                19 | 20 => {
++                    self.stems += self.stack.len() / 2;
++                    self.stack.clear();
++                    i += self.stems.div_ceil(8);
++                }
++                10 | 29 => {
++                    let global = b0 == 29;
++                    let subrs = if global { self.global } else { self.local };
++                    let number = self.stack.pop().ok_or(Walk::Unsupported)?;
++                    let index = number as i64 + bias(subrs.len());
++                    let Some(&subr) = usize::try_from(index).ok().and_then(|i| subrs.get(i)) else {
++                        return Err(Walk::Unsupported);
++                    };
++                    let used = if global { &mut *self.used_global } else { &mut *self.used_local };
++                    used[index as usize] = true;
++                    if self.run(subr, depth + 1)? {
++                        return Ok(true);
++                    }
++                }
++                11 => return Ok(false),
++                14 => {
++                    if self.stack.len() >= 4 {
++                        return Err(Walk::Seac);
++                    }
++                    return Ok(true);
++                }
++                12 => {
++                    let b1 = *code.get(i).ok_or(Walk::Unsupported)?;
++                    i += 1;
++                    match b1 {
++                        // dotsection, hflex, flex, hflex1, flex1
++                        0 | 34..=37 => self.stack.clear(),
++                        // Arithmetic, storage, and conditional operators.
++                        _ => return Err(Walk::Unsupported),
++                    }
++                }
++                // Path construction operators.
++                4..=8 | 21 | 22 | 24..=27 | 30 | 31 => self.stack.clear(),
++                _ => return Err(Walk::Unsupported),
++            }
++        }
++        Ok(false)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A name-keyed CFF with three glyphs, one local and one global
++    /// subroutine each, a hintmask, and a FontMatrix.
++    fn sample(matrix: bool) -> Vec<u8> {
++        let notdef = vec![139, 14]; // width 0, endchar
++        // hstem pair, hintmask (1 byte), callsubr 0 (-107), endchar.
++        let a = vec![139, 150, 1, 19, 0x80, 32, 10, 14];
++        // callgsubr 1 (-106), endchar.
++        let b = vec![33, 29, 14];
++        let charstrings = index(&[notdef, a, b]);
++        let locals = index(&[vec![139, 139, 21, 11], vec![139, 139, 21, 11]]);
++        let globals = index(&[vec![139, 22, 11], vec![139, 30, 11]]);
++
++        let mut private = Vec::new();
++        private.extend(int(500));
++        private.extend(op(20)); // defaultWidthX
++        let private_len = private.len() + 6;
++        private.extend(int5(private_len as i32));
++        private.extend(op(OP_SUBRS));
++
++        let top = |charstrings_at: i32, private_at: i32| {
++            let mut dict = Vec::new();
++            dict.extend(int(-10));
++            dict.extend(int(-20));
++            dict.extend(int(500));
++            dict.extend(int(700));
++            dict.extend(op(OP_FONT_BBOX));
++            if matrix {
++                for value in [0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0] {
++                    dict.extend(real(value));
++                }
++                dict.extend(op(OP_FONT_MATRIX));
++            }
++            dict.extend(int5(charstrings_at));
++            dict.extend(op(OP_CHARSTRINGS));
++            dict.extend(int5(private.len() as i32));
++            dict.extend(int5(private_at));
++            dict.extend(op(OP_PRIVATE));
++            index(&[dict])
++        };
++        let names = index(&[b"Sample".to_vec()]);
++        let strings = index(&[]);
++        let start = 4 + names.len() + top(0, 0).len() + strings.len() + globals.len();
++        let private_at = start + charstrings.len();
++        let mut out = vec![1, 0, 4, 4];
++        out.extend(names);
++        out.extend(top(start as i32, private_at as i32));
++        out.extend(strings);
++        out.extend(globals);
++        out.extend(charstrings);
++        out.extend(private);
++        out.extend(locals);
++        out
++    }
++
++    fn top_dict(cff: &[u8]) -> Vec<(u16, Vec<f64>)> {
++        let (_, at) = parse_index(cff, 4).unwrap();
++        let (tops, _) = parse_index(cff, at).unwrap();
++        parse_dict(tops[0]).unwrap().into_iter().map(|e| (e.op, e.values)).collect()
++    }
++
++    #[test]
++    fn name_keyed_fonts_become_cid_keyed_with_duplicate_glyphs() {
++        let source = sample(false);
++        let out = subset_cff(&source, &[0, 1, 1, 2]).unwrap();
++        let font = SourceFont::parse(&out).unwrap();
++        assert_eq!(font.charstrings.len(), 4);
++        assert_eq!(font.charstrings[1], font.charstrings[2]);
++        assert_eq!(font.fds.len(), 1);
++        assert_eq!(font.fd_select.as_deref(), Some(&[0u8, 0, 0, 0][..]));
++        let top = top_dict(&out);
++        assert_eq!(top[0], (OP_ROS, vec![391.0, 392.0, 0.0]));
++        let matrix = top.iter().find(|(op, _)| *op == OP_FONT_MATRIX).unwrap();
++        assert_eq!(matrix.1, vec![0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
++        let fd_matrix = font.fds[0].matrix.as_ref().unwrap();
++        assert_eq!(fd_matrix.values, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
++        // Identity charset: CIDs 1..3 for glyphs 1..3.
++        let charset_at = top.iter().find(|(op, _)| *op == OP_CHARSET).unwrap().1[0] as usize;
++        assert_eq!(&out[charset_at..charset_at + 5], &[2, 0, 1, 0, 2]);
++        // The Private DICT keeps its values and points at its subroutines.
++        assert_eq!(font.fds[0].local_subrs.len(), 2);
++        assert!(font.fds[0].private.starts_with(&int(500)));
++    }
++
++    #[test]
++    fn unreached_subroutines_become_return() {
++        let out = subset_cff(&sample(false), &[0, 1]).unwrap();
++        let font = SourceFont::parse(&out).unwrap();
++        assert_eq!(font.fds[0].local_subrs, vec![&[139, 139, 21, 11][..], &[11][..]]);
++        assert_eq!(font.global_subrs, vec![&[11][..], &[11][..]]);
++        let out = subset_cff(&sample(false), &[0, 2]).unwrap();
++        let font = SourceFont::parse(&out).unwrap();
++        assert_eq!(font.global_subrs, vec![&[11][..], &[139, 30, 11][..]]);
++        assert_eq!(font.fds[0].local_subrs, vec![&[11][..], &[11][..]]);
++    }
++
++    #[test]
++    fn font_matrix_moves_to_the_top_dict() {
++        let out = subset_cff(&sample(true), &[0, 1]).unwrap();
++        let top = top_dict(&out);
++        let matrix = top.iter().find(|(op, _)| *op == OP_FONT_MATRIX).unwrap();
++        assert_eq!(matrix.1, vec![0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0]);
++        let bbox = top.iter().find(|(op, _)| *op == OP_FONT_BBOX).unwrap();
++        assert_eq!(bbox.1, vec![-10.0, -20.0, 500.0, 700.0]);
++    }
++
++    #[test]
++    fn cid_keyed_output_can_be_subset_again() {
++        // The output is itself a valid CID-keyed source.
++        let once = subset_cff(&sample(true), &[0, 1, 2]).unwrap();
++        let twice = subset_cff(&once, &[0, 2, 2]).unwrap();
++        let font = SourceFont::parse(&twice).unwrap();
++        assert_eq!(font.charstrings.len(), 3);
++        assert_eq!(font.charstrings[1], &[33, 29, 14][..]);
++        assert_eq!(font.global_subrs[1], &[139, 30, 11][..]);
++        let top = top_dict(&twice);
++        let matrix = top.iter().find(|(op, _)| *op == OP_FONT_MATRIX).unwrap();
++        assert_eq!(matrix.1, vec![0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0]);
++    }
++
++    #[test]
++    fn seac_accents_are_reported() {
++        // endchar with accent arguments: adx ady bchar achar.
++        let charstrings = index(&[vec![139, 14], vec![139, 139, 204, 204, 14]]);
++        let names = index(&[b"S".to_vec()]);
++        let top = |at: i32| {
++            let mut dict = int5(at).to_vec();
++            dict.extend(op(OP_CHARSTRINGS));
++            index(&[dict])
++        };
++        // Header, names, Top DICT, and empty String and Global Subr INDEXes.
++        let at = 4 + names.len() + top(0).len() + 4;
++        let mut source = vec![1, 0, 4, 4];
++        source.extend(names);
++        source.extend(top(at as i32));
++        source.extend([0, 0, 0, 0]);
++        source.extend(charstrings);
++        assert!(subset_cff(&source, &[0]).is_ok());
++        assert!(subset_cff(&source, &[0, 1]).unwrap_err().contains("seac"));
++    }
++
++    #[test]
++    fn dict_numbers_round_trip() {
++        for value in [0, 1, -1, 107, -107, 108, -108, 1131, -1131, 1132, 70000, -70000] {
++            let mut data = int(value);
++            data.push(17);
++            assert_eq!(parse_dict(&data).unwrap()[0].values, vec![value as f64]);
++        }
++        for value in [0.001, -0.5, 0.00048828125, 12.25] {
++            let mut data = real(value);
++            data.push(17);
++            assert_eq!(parse_dict(&data).unwrap()[0].values, vec![value]);
++        }
++    }
++}
+diff --git a/engine/src/font/mod.rs b/engine/src/font/mod.rs
+index 8ed85df..aec462c 100644
+--- a/engine/src/font/mod.rs
++++ b/engine/src/font/mod.rs
+@@ -6,6 +6,7 @@
+ //! which don't require embedding. Custom font support via ttf-parser comes next.
+ 
+ pub mod builtin;
++pub mod cff;
+ pub mod fallback;
+ pub mod metrics;
+ pub mod subset;
+diff --git a/engine/src/font/subset.rs b/engine/src/font/subset.rs
+index 126f31e..ace6bd3 100644
+--- a/engine/src/font/subset.rs
++++ b/engine/src/font/subset.rs
+@@ -161,7 +161,7 @@ pub fn subset_ttf(
+ 
+ // ─── Table Locating ─────────────────────────────────────────────
+ 
+-fn find_table<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
++pub(crate) fn find_table<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+     if data.len() < 12 {
+         return None;
+     }
+diff --git a/engine/src/pdf/certify.rs b/engine/src/pdf/certify.rs
+index cc3d83e..a177437 100644
+--- a/engine/src/pdf/certify.rs
++++ b/engine/src/pdf/certify.rs
+@@ -311,13 +311,13 @@ fn build_incremental_update(
+     );
+ 
+     if let Some(ref reason) = config.reason {
+-        sig_dict.push_str(&format!("/Reason ({})\n", escape_pdf_string(reason)));
++        sig_dict.push_str(&format!("/Reason {}\n", super::PdfWriter::pdf_text_string(reason)));
+     }
+     if let Some(ref location) = config.location {
+-        sig_dict.push_str(&format!("/Location ({})\n", escape_pdf_string(location)));
++        sig_dict.push_str(&format!("/Location {}\n", super::PdfWriter::pdf_text_string(location)));
+     }
+     if let Some(ref contact) = config.contact {
+-        sig_dict.push_str(&format!("/ContactInfo ({})\n", escape_pdf_string(contact)));
++        sig_dict.push_str(&format!("/ContactInfo {}\n", super::PdfWriter::pdf_text_string(contact)));
+     }
+ 
+     // Cert as hex string
+diff --git a/engine/src/pdf/mod.rs b/engine/src/pdf/mod.rs
+index 3bb6248..9108558 100644
+--- a/engine/src/pdf/mod.rs
++++ b/engine/src/pdf/mod.rs
+@@ -23,8 +23,10 @@
+ //!
+ //! Standard PDF fonts (Helvetica, Times, Courier) use simple Type1 references.
+ //! Custom TrueType fonts are embedded as CIDFontType2 with Identity-H encoding,
+-//! producing 5 PDF objects per font: FontFile2, FontDescriptor, CIDFont,
+-//! ToUnicode CMap, and the root Type0 dictionary.
++//! producing 6 PDF objects per font: FontFile2, FontDescriptor, CIDToGIDMap,
++//! CIDFont, ToUnicode CMap, and the root Type0 dictionary. OpenType fonts with
++//! CFF outlines are embedded as CIDFontType0 with a CID-keyed FontFile3
++//! /CIDFontType0C program and no CIDToGIDMap.
+ 
+ pub mod certify;
+ pub mod merge;
+@@ -37,7 +39,8 @@ use std::fmt::Write as FmtWrite; // for write! on String
+ use std::io::Write as IoWrite; // for write! on Vec<u8>
+ 
+ use crate::error::FormeError;
+-use crate::font::subset::subset_ttf;
++use crate::font::cff::subset_cff;
++use crate::font::subset::{find_table, subset_ttf};
+ use crate::font::{FontContext, FontData, FontKey};
+ use crate::layout::*;
+ use crate::model::*;
+@@ -479,10 +482,10 @@ impl PdfWriter {
+                             .unwrap_or_default();
+                         // PDF/UA 7.18.1-2 / 7.18.5-2: a link annotation must
+                         // carry an alternate description in its /Contents key.
+-                        let contents = Self::escape_pdf_string(&format!("Link to {anchor}"));
++                        let contents = Self::pdf_text_string(&format!("Link to {anchor}"));
+                         let annot_dict = format!(
+                             "<< /Type /Annot /Subtype /Link /Rect {} /Border [0 0 0] \
+-                             /F 4 /Contents ({}){} \
++                             /F 4 /Contents {}{} \
+                              /A << /S /GoTo /D [{} 0 R /XYZ 0 {:.2} null] >> >>",
+                             rect, contents, sp_str, bm.page_obj_id, bm.y_pdf
+                         );
+@@ -506,9 +509,9 @@ impl PdfWriter {
+                     let href_esc = Self::escape_pdf_string(&annot.href);
+                     let annot_dict = format!(
+                         "<< /Type /Annot /Subtype /Link /Rect {} /Border [0 0 0] \
+-                         /F 4 /Contents ({}){} \
++                         /F 4 /Contents {}{} \
+                          /A << /Type /Action /S /URI /URI ({}) >> >>",
+-                        rect, href_esc, sp_str, href_esc
++                        rect, Self::pdf_text_string(&annot.href), sp_str, href_esc
+                     );
+                     builder.objects.push(PdfObject {
+                         id: annot_obj_id,
+@@ -715,13 +718,14 @@ impl PdfWriter {
+ 
+             let fs_obj_id = builder.objects.len();
+             let mut fs_data = format!(
+-                "<< /Type /Filespec /F ({name}) /UF ({name}) /EF << /F {ef} 0 R >> /AFRelationship /{rel}",
++                "<< /Type /Filespec /F ({name}) /UF {uf} /EF << /F {ef} 0 R >> /AFRelationship /{rel}",
+                 name = Self::escape_pdf_string(&att.name),
++                uf = Self::pdf_text_string(&att.name),
+                 ef = ef_obj_id,
+                 rel = relationship.pdf_name(),
+             );
+             if let Some(desc) = &att.description {
+-                let _ = write!(fs_data, " /Desc ({})", Self::escape_pdf_string(desc));
++                let _ = write!(fs_data, " /Desc {}", Self::pdf_text_string(desc));
+             }
+             fs_data.push_str(" >>");
+             builder.objects.push(PdfObject {
+@@ -1339,13 +1343,13 @@ impl PdfWriter {
+             let id = builder.objects.len();
+             let mut info = String::from("<< ");
+             if let Some(ref title) = metadata.title {
+-                let _ = write!(info, "/Title ({}) ", Self::escape_pdf_string(title));
++                let _ = write!(info, "/Title {} ", Self::pdf_text_string(title));
+             }
+             if let Some(ref author) = metadata.author {
+-                let _ = write!(info, "/Author ({}) ", Self::escape_pdf_string(author));
++                let _ = write!(info, "/Author {} ", Self::pdf_text_string(author));
+             }
+             if let Some(ref subject) = metadata.subject {
+-                let _ = write!(info, "/Subject ({}) ", Self::escape_pdf_string(subject));
++                let _ = write!(info, "/Subject {} ", Self::pdf_text_string(subject));
+             }
+             let _ = write!(info, "/Producer (Forme 0.6) /Creator (Forme) >>");
+             builder.objects.push(PdfObject {
+@@ -3623,14 +3627,29 @@ impl PdfWriter {
+             all_orig_gids.insert(gid);
+         }
+ 
++        // OpenType fonts with PostScript outlines keep their source glyph IDs
++        // here; the CFF program is subset after CIDs are allocated.
++        let cff_table = find_table(ttf_data, b"CFF ");
++        if cff_table.is_none() && find_table(ttf_data, b"CFF2").is_some() {
++            return Err(FormeError::FontError(format!(
++                "Font '{}' has CFF2 outlines, which cannot be embedded; use a TrueType \
++                 or CFF OpenType font",
++                key.family
++            )));
++        }
++
+         // Subset the font to only include used glyphs
+-        let (embed_ttf, gid_remap) = match subset_ttf(ttf_data, &all_orig_gids) {
+-            Ok(subset_result) => (subset_result.ttf_data, subset_result.gid_remap),
+-            Err(_) => {
+-                // Subsetting failed — fall back to embedding the full font (identity remap)
+-                let identity: HashMap<u16, u16> =
+-                    all_orig_gids.iter().map(|&gid| (gid, gid)).collect();
+-                (ttf_data.to_vec(), identity)
++        let (embed_ttf, gid_remap) = if cff_table.is_some() {
++            (Vec::new(), all_orig_gids.iter().map(|&gid| (gid, gid)).collect())
++        } else {
++            match subset_ttf(ttf_data, &all_orig_gids) {
++                Ok(subset_result) => (subset_result.ttf_data, subset_result.gid_remap),
++                Err(_) => {
++                    // Subsetting failed — fall back to embedding the full font (identity remap)
++                    let identity: HashMap<u16, u16> =
++                        all_orig_gids.iter().map(|&gid| (gid, gid)).collect();
++                    (ttf_data.to_vec(), identity)
++                }
+             }
+         };
+ 
+@@ -3679,16 +3698,41 @@ impl PdfWriter {
+ 
+         let pdf_font_name = Self::sanitize_font_name(&key.family, key.weight, key.italic);
+ 
+-        // 1. FontFile2 stream — compressed subset TTF bytes
+-        let compressed_ttf = compress_to_vec_zlib(&embed_ttf, 6);
++        // 1. Font program stream: a TrueType subset (FontFile2), or for CFF
++        // outlines a CID-keyed CFF subset whose CIDs are the PDF codes
++        // (FontFile3 /CIDFontType0C, PDF 32000-1 §9.9).
++        let cff_program = match cff_table {
++            Some(cff) => {
++                let glyphs: Vec<u16> = (0..cid_to_gid.len() as u16)
++                    .map(|cid| cid_to_gid.get(&cid).copied().unwrap_or(0))
++                    .collect();
++                Some(subset_cff(cff, &glyphs).map_err(|e| {
++                    FormeError::FontError(format!(
++                        "Failed to embed CFF font '{}': {}", key.family, e
++                    ))
++                })?)
++            }
++            None => None,
++        };
++        let font_file_key = if cff_program.is_some() { "FontFile3" } else { "FontFile2" };
++        let program = cff_program.as_deref().unwrap_or(&embed_ttf);
++        let compressed_ttf = compress_to_vec_zlib(program, 6);
+         let fontfile2_id = builder.objects.len();
+         let mut fontfile2_data: Vec<u8> = Vec::new();
+-        let _ = write!(
+-            fontfile2_data,
+-            "<< /Length {} /Length1 {} /Filter /FlateDecode >>\nstream\n",
+-            compressed_ttf.len(),
+-            embed_ttf.len()
+-        );
++        if cff_program.is_some() {
++            let _ = write!(
++                fontfile2_data,
++                "<< /Length {} /Subtype /CIDFontType0C /Filter /FlateDecode >>\nstream\n",
++                compressed_ttf.len()
++            );
++        } else {
++            let _ = write!(
++                fontfile2_data,
++                "<< /Length {} /Length1 {} /Filter /FlateDecode >>\nstream\n",
++                compressed_ttf.len(),
++                embed_ttf.len()
++            );
++        }
+         fontfile2_data.extend_from_slice(&compressed_ttf);
+         fontfile2_data.extend_from_slice(b"\nendstream");
+         builder.objects.push(PdfObject {
+@@ -3720,7 +3764,7 @@ impl PdfWriter {
+             "<< /Type /FontDescriptor /FontName /{} /Flags {} \
+              /FontBBox {} /ItalicAngle {} \
+              /Ascent {} /Descent {} /CapHeight {} /StemV {} \
+-             /FontFile2 {} 0 R >>",
++             /{} {} 0 R >>",
+             pdf_font_name,
+             flags,
+             bbox_str,
+@@ -3729,6 +3773,7 @@ impl PdfWriter {
+             (descender as f64 * scale) as i32,
+             cap_height as i32,
+             stem_v,
++            font_file_key,
+             fontfile2_id,
+         );
+         builder.objects.push(PdfObject {
+@@ -3737,6 +3782,8 @@ impl PdfWriter {
+         });
+ 
+         // Explicit CIDToGIDMap permits multiple source strings to share a glyph.
++        // CIDFontType0 fonts select glyphs through the CFF charset instead,
++        // where each CID already has its own glyph.
+         let cidmap_id = builder.objects.len();
+         let mut cidmap = vec![0u8; cid_to_gid.len() * 2];
+         for (&cid, &gid) in &cid_to_gid {
+@@ -3749,7 +3796,9 @@ impl PdfWriter {
+         ).into_bytes();
+         cidmap_data.extend_from_slice(&compressed_map);
+         cidmap_data.extend_from_slice(b"\nendstream");
+-        builder.objects.push(PdfObject { id: cidmap_id, data: cidmap_data });
++        if cff_program.is_none() {
++            builder.objects.push(PdfObject { id: cidmap_id, data: cidmap_data });
++        }
+ 
+         // 3. CIDFont dictionary (DescendantFont)
+         let cidfont_id = builder.objects.len();
+@@ -3758,12 +3807,17 @@ impl PdfWriter {
+             .glyph_hor_advance(ttf_parser::GlyphId(0))
+             .map(|adv| adv as f64 * 1000.0 / subset_upem as f64)
+             .unwrap_or(1000.0);
++        let (cid_subtype, cid_to_gid_map) = if cff_program.is_some() {
++            ("CIDFontType0", String::new())
++        } else {
++            ("CIDFontType2", format!(" /CIDToGIDMap {} 0 R", cidmap_id))
++        };
+         let cidfont_dict = format!(
+-            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{} \
++            "<< /Type /Font /Subtype /{} /BaseFont /{} \
+              /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+-             /FontDescriptor {} 0 R /DW {:.4} /W {} \
+-             /CIDToGIDMap {} 0 R >>",
+-            pdf_font_name, font_descriptor_id, default_width, w_array, cidmap_id,
++             /FontDescriptor {} 0 R /DW {:.4} /W {}{} >>",
++            cid_subtype, pdf_font_name, font_descriptor_id, default_width, w_array,
++            cid_to_gid_map,
+         );
+         builder.objects.push(PdfObject {
+             id: cidfont_id,
+@@ -4268,8 +4322,8 @@ impl PdfWriter {
+         // Fill in outline items with /Prev, /Next, /Parent, /Dest
+         for (i, (bm, &item_id)) in bookmarks.iter().zip(item_ids.iter()).enumerate() {
+             let mut dict = format!(
+-                "<< /Title ({}) /Parent {} 0 R /Dest [{} 0 R /XYZ 0 {:.2} null]",
+-                Self::escape_pdf_string(&bm.title),
++                "<< /Title {} /Parent {} 0 R /Dest [{} 0 R /XYZ 0 {:.2} null]",
++                Self::pdf_text_string(&bm.title),
+                 outlines_id,
+                 bm.page_obj_id,
+                 bm.y_pdf,
+@@ -4367,6 +4421,23 @@ impl PdfWriter {
+         }
+     }
+ 
++    /// A PDF text string token (PDF 32000-1 §7.9.2.2), delimiters included:
++    /// a literal string when every character is printable ASCII, otherwise
++    /// UTF-16BE with a byte order mark as a hexadecimal string. Raw UTF-8
++    /// bytes would be read as PDFDocEncoding.
++    pub(crate) fn pdf_text_string(s: &str) -> String {
++        if s.chars().all(|c| matches!(c, ' '..='~')) {
++            return format!("({})", Self::escape_pdf_string(s));
++        }
++        let mut out = String::with_capacity(6 + s.len() * 4);
++        out.push_str("<FEFF");
++        for unit in s.encode_utf16() {
++            let _ = write!(out, "{:04X}", unit);
++        }
++        out.push('>');
++        out
++    }
++
+     /// Escape special characters in a PDF string.
+     pub(crate) fn escape_pdf_string(s: &str) -> String {
+         s.replace('\\', "\\\\")
+@@ -4809,6 +4880,31 @@ mod tests {
+         assert_eq!(&icc[16..20], b"RGB ", "ICC data colour space is not RGB");
+     }
+ 
++    #[test]
++    fn test_pdf_text_string() {
++        assert_eq!(PdfWriter::pdf_text_string("Plain (title)"), "(Plain \\(title\\))");
++        // Arabic, Latin-1, and a supplementary-plane character as UTF-16BE.
++        assert_eq!(PdfWriter::pdf_text_string("رد"), "<FEFF0631062F>");
++        assert_eq!(PdfWriter::pdf_text_string("é"), "<FEFF00E9>");
++        assert_eq!(PdfWriter::pdf_text_string("⏳𝐀"), "<FEFF23F3D835DC00>");
++        assert_eq!(PdfWriter::pdf_text_string("a\nb"), "<FEFF0061000A0062>");
++    }
++
++    #[test]
++    fn test_info_dictionary_uses_text_strings() {
++        let title = "الرد على الملاحظات";
++        let doc: Document = serde_json::from_str(&format!(
++            r#"{{"children": [], "metadata": {{"title": "{title}", "author": "Ada (A)", "subject": "Ünïcode"}}}}"#
++        ))
++        .unwrap();
++        let bytes = crate::render(&doc).unwrap();
++        let text = String::from_utf8_lossy(&bytes);
++        let utf16: String = title.encode_utf16().map(|unit| format!("{unit:04X}")).collect();
++        assert!(text.contains(&format!("/Title <FEFF{utf16}>")), "{text}");
++        assert!(text.contains("/Author (Ada \\(A\\))"));
++        assert!(text.contains("/Subject <FEFF00DC006E00EF0063006F00640065>"));
++    }
++
+     #[test]
+     fn test_escape_pdf_string() {
+         assert_eq!(
+diff --git a/engine/src/pdf/tagged.rs b/engine/src/pdf/tagged.rs
+index 583ec0e..3585f5a 100644
+--- a/engine/src/pdf/tagged.rs
++++ b/engine/src/pdf/tagged.rs
+@@ -365,8 +365,7 @@ impl TagBuilder {
+             );
+ 
+             if let Some(ref alt) = elem.alt {
+-                let escaped = super::PdfWriter::escape_pdf_string(alt);
+-                let _ = write!(dict, " /Alt ({})", escaped);
++                let _ = write!(dict, " /Alt {}", super::PdfWriter::pdf_text_string(alt));
+             }
+ 
+             // Table cell attributes in a single /A dict with owner /Table:

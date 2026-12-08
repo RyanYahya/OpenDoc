@@ -77,7 +77,7 @@ Width is required and measured in PDF points. Optional height is a maximum bound
 
 ## Fonts: actual files, actual PDF checks
 
-Import static TTF/OTF faces from one family together, with repeated `--file` flags. The app asks only for font files. OpenDoc reads their family name, embedded English description (when present), weight, and style, then renders and checks a PDF specimen. A font without an embedded description stays blank; optional agent guidance can be edited later. Variable fonts, font collections, and web-font conversion are outside this release.
+Import static TTF/OTF faces from one family together, with repeated `--file` flags. The app asks only for font files. OpenDoc reads their family name, embedded English description (when present), weight, and style, then renders and checks a PDF specimen. A font without an embedded description stays blank; optional agent guidance can be edited later. OTF faces may have TrueType or CFF outlines; PDFs embed a subset of either with its correct font type. CFF2 outlines, variable fonts, font collections, and web-font conversion are outside this release.
 
 ```sh
 npx opendoc assets import font --id acme-sans --file /path/to/AcmeSans-Regular.ttf --file /path/to/AcmeSans-Bold.ttf --file /path/to/AcmeSans-Italic.ttf
